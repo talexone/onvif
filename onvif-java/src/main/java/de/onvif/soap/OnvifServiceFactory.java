@@ -45,20 +45,35 @@ public class OnvifServiceFactory {
             SimpleSecurityHandler securityHandler,
             boolean verbose) {
 
-        // Use service class name as cache key
-        String cacheKey = serviceClass.getName();
+        // Cache key must include the service address and the security handler's identity, not
+        // just the service class: the cached JaxWsProxyFactoryBean's handler list holds a
+        // reference to this specific securityHandler (added once in createProxyFactory, below).
+        // Keying only on the class name meant every camera sharing a service type (e.g. every
+        // camera's Media proxy) reused whichever camera's securityHandler got cached first -
+        // including its clock-offset state from PTZLNK-18 - silently signing other cameras'
+        // requests with the wrong credentials/offset. Confirmed by reproduction: two cameras
+        // connecting concurrently, one whose firmware enforces the WS-Security timestamp and one
+        // that doesn't, intermittently fail the one that enforces it depending on connection order.
+        // The address alone isn't enough either: the same OnvifDevice briefly uses the same
+        // Device address both anonymously (the PTZLNK-18 clock check) and authenticated, which
+        // are two different securityHandler values (null vs. real) that must not share a cache
+        // entry - hence including its identity hash here too.
+        String cacheKey = serviceClass.getName() + "@" + serviceAddr + "#"
+                + (securityHandler == null ? "anon" : System.identityHashCode(securityHandler));
 
         JaxWsProxyFactoryBean proxyFactory = proxyCache.get(cacheKey);
         if (proxyFactory == null) {
-            logger.debug("First-time creating service proxy {} - parsing and caching Schema", serviceClass.getSimpleName());
+            logger.debug("First-time creating service proxy {} for {} - parsing and caching Schema",
+                    serviceClass.getSimpleName(), serviceAddr);
             // Parse Schema and cache on first creation
             proxyFactory = createProxyFactory(servicePort, securityHandler, verbose);
             proxyCache.put(cacheKey, proxyFactory);
         } else {
-            logger.debug("Reusing cached service proxy configuration {} - skipping Schema parsing", serviceClass.getSimpleName());
+            logger.debug("Reusing cached service proxy configuration {} for {} - skipping Schema parsing",
+                    serviceClass.getSimpleName(), serviceAddr);
         }
 
-        // Set specific address for each instance - create new factory instance to avoid concurrency issues
+        // Clone so each call gets its own Client/Service instance, even when reusing the cached config.
         JaxWsProxyFactoryBean instanceFactory = cloneProxyFactory(proxyFactory);
         if (serviceAddr != null) {
             instanceFactory.setAddress(serviceAddr);
