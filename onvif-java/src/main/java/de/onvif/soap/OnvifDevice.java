@@ -30,6 +30,7 @@ import org.slf4j.LoggerFactory;
 import java.net.*;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.GregorianCalendar;
 import java.util.List;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
@@ -124,6 +125,15 @@ public class OnvifDevice {
   protected void init() throws ConnectException, SOAPException {
     logger.debug("Initializing ONVIF device connection: {}", url);
 
+    // PTZLNK-18: some cameras (observed on certain Hikvision units) reject the WS-UsernameToken
+    // timestamp when this machine's clock drifts from the camera's by more than a few minutes.
+    // GetSystemDateAndTime is one of the few ONVIF operations accessible without authentication,
+    // so measure the offset with an unauthenticated call before building the authenticated proxy
+    // everything else uses, and have the security handler apply it to every timestamp it sends.
+    if (securityHandler != null) {
+      syncClockOffset();
+    }
+
     DeviceService deviceService = new DeviceService(null, DeviceService.SERVICE);
     BindingProvider deviceServicePort = (BindingProvider) deviceService.getDevicePort();
 
@@ -145,6 +155,49 @@ public class OnvifDevice {
     logger.debug("Device initialization completed, capabilities cached, other services will be initialized on demand");
     // Note: Other services (Media, PTZ, Imaging, Events) now use lazy initialization
     // They will only be created on first access, significantly reducing memory usage
+  }
+
+  /**
+   * Measures the offset between this machine's clock and the camera's own clock using an
+   * unauthenticated GetSystemDateAndTime call, and applies it to {@link #securityHandler} so
+   * every subsequent authenticated request's WS-UsernameToken timestamp is adjusted to match the
+   * camera's clock instead of this machine's (PTZLNK-18). Best-effort: any failure here is logged
+   * and swallowed, leaving the offset at zero (today's behaviour), so a camera that doesn't allow
+   * even this unauthenticated call still gets a chance to connect normally.
+   */
+  private void syncClockOffset() {
+    try {
+      DeviceService clockCheckService = new DeviceService(null, DeviceService.SERVICE);
+      BindingProvider clockCheckPort = (BindingProvider) clockCheckService.getDevicePort();
+      Device unauthenticatedDevice = OnvifServiceFactory.createServiceProxy(
+          clockCheckPort, url.toString() + DEVICE_SERVICE, Device.class, null, verbose);
+
+      long beforeMillis = System.currentTimeMillis();
+      org.onvif.ver10.schema.SystemDateTime systemDateTime = unauthenticatedDevice.getSystemDateAndTime();
+      long afterMillis = System.currentTimeMillis();
+
+      if (systemDateTime == null || systemDateTime.getUTCDateTime() == null) {
+        logger.debug("Camera {} did not return a UTC time; skipping clock offset compensation", url);
+        return;
+      }
+
+      org.onvif.ver10.schema.Time time = systemDateTime.getUTCDateTime().getTime();
+      org.onvif.ver10.schema.Date date = systemDateTime.getUTCDateTime().getDate();
+      Calendar cameraCal = new GregorianCalendar(TimeZone.getTimeZone("UTC"));
+      cameraCal.set(date.getYear(), date.getMonth() - 1, date.getDay(), time.getHour(), time.getMinute(),
+          time.getSecond());
+      cameraCal.set(Calendar.MILLISECOND, 0);
+
+      // Midpoint of the request/response as a rough compensation for round-trip time.
+      long localMillisAtCameraResponse = (beforeMillis + afterMillis) / 2;
+      long offsetMillis = cameraCal.getTimeInMillis() - localMillisAtCameraResponse;
+
+      securityHandler.setClockOffsetMillis(offsetMillis);
+      logger.debug("Clock offset vs camera {}: {} ms", url, offsetMillis);
+    } catch (Exception ex) {
+      logger.debug("Could not determine clock offset for camera {}, proceeding without compensation: {}", url,
+          ex.getMessage());
+    }
   }
 
   /**

@@ -23,11 +23,26 @@ public class SimpleSecurityHandler implements SOAPHandler<SOAPMessageContext> {
     private final String username;
     private final String password;
     private String utcTime;
+    /** Added to the local clock when building the WS-UsernameToken timestamp (PTZLNK-18). */
+    private volatile long clockOffsetMillis = 0;
     private static final Random rnd = new SecureRandom();
 
     public SimpleSecurityHandler(String username, String password) {
         this.username = username;
         this.password = password;
+    }
+
+    /**
+     * Sets the offset (camera time minus local time, in milliseconds) to apply when building the
+     * WS-UsernameToken Created timestamp. Compensates for clock skew between this machine and the
+     * camera, which some devices (e.g. some Hikvision models) reject requests over.
+     */
+    public void setClockOffsetMillis(long clockOffsetMillis) {
+        this.clockOffsetMillis = clockOffsetMillis;
+    }
+
+    public long getClockOffsetMillis() {
+        return clockOffsetMillis;
     }
 
     public byte[] generateNonce(int length) {
@@ -124,6 +139,7 @@ public class SimpleSecurityHandler implements SOAPHandler<SOAPMessageContext> {
         SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'");
         sdf.setTimeZone(new SimpleTimeZone(SimpleTimeZone.UTC_TIME, "UTC"));
         Calendar cal = new GregorianCalendar(TimeZone.getTimeZone("UTC"));
+        cal.setTimeInMillis(cal.getTimeInMillis() + clockOffsetMillis);
         String utcTime = sdf.format(cal.getTime());
         this.utcTime = utcTime;
         return utcTime;
